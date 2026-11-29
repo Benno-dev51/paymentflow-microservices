@@ -1,9 +1,12 @@
 package com.paymentflow.payment_api.service;
 
+import com.paymentflow.payment_api.application.TransferPersistenceWriter;
+import com.paymentflow.payment_api.application.port.TransferStore;
 import com.paymentflow.payment_api.dto.TransferRequest;
 import com.paymentflow.payment_api.model.Transfer;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
 
@@ -15,10 +18,17 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class TransferProducer {
 
+    private final TransferStore transferStore;
+    private final TransferPersistenceWriter persistenceWriter;
     private final KafkaTemplate<String, Transfer> kafkaTemplate;
     private static final String TOPIC = "payment-events";
 
     public Transfer sendTransferEvent(TransferRequest request, String idempotencyKey) {
+        var existingTransfer = transferStore.findByIdempotencyKey(idempotencyKey);
+        if (existingTransfer.isPresent()) {
+            return existingTransfer.get();
+        }
+
         Transfer transferEvent = Transfer.builder()
                 .id(UUID.randomUUID())
                 .idempotencyKey(idempotencyKey)
@@ -30,10 +40,18 @@ public class TransferProducer {
                 .createdAt(LocalDateTime.now())
                 .build();
 
-        log.info("Publicando transferencia {} con Idempotency-Key {} al topic {}",
-                transferEvent.getId(), idempotencyKey, TOPIC);
+        Transfer persistedTransfer;
+        try {
+            persistedTransfer = persistenceWriter.saveAndFlush(transferEvent);
+        } catch (DataIntegrityViolationException exception) {
+            return transferStore.findByIdempotencyKey(idempotencyKey)
+                    .orElseThrow(() -> exception);
+        }
 
-        kafkaTemplate.send(TOPIC, transferEvent.getId().toString(), transferEvent);
-        return transferEvent;
+        log.info("Publicando transferencia {} con Idempotency-Key {} al topic {}",
+                persistedTransfer.getId(), idempotencyKey, TOPIC);
+
+        kafkaTemplate.send(TOPIC, persistedTransfer.getId().toString(), persistedTransfer);
+        return persistedTransfer;
     }
 }
